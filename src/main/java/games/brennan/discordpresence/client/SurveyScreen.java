@@ -127,7 +127,7 @@ public final class SurveyScreen extends Screen {
         if (q.allowComment()) {
             commentBox = new EditBox(this.font, left, y, CONTENT_WIDTH, 20,
                     Component.translatable("discordpresence.survey.comment"));
-            commentBox.setMaxLength(256);
+            commentBox.setMaxLength(games.brennan.discordpresence.survey.SurveyLimits.MAX_COMMENT);
             commentBox.setHint(Component.translatable(
                     isChoice ? "discordpresence.survey.hint.choice"
                             : hasScale ? "discordpresence.survey.hint.scale"

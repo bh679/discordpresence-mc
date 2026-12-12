@@ -61,8 +61,9 @@ class SurveyTest {
     void commentIsSingleLineAndCapped() {
         assertEquals("a b", SurveyManager.sanitizeComment("a\nb"));
         assertEquals("", SurveyManager.sanitizeComment(null));
-        String veryLong = "x".repeat(401);
-        assertTrue(SurveyManager.sanitizeComment(veryLong).length() <= 301);
+        assertEquals(4000, SurveyManager.sanitizeComment("x".repeat(4000)).length());
+        String veryLong = "x".repeat(SurveyLimits.MAX_COMMENT + 100);
+        assertTrue(SurveyManager.sanitizeComment(veryLong).length() <= SurveyLimits.MAX_COMMENT + 1);
     }
 
     @Test

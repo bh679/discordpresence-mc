@@ -34,7 +34,6 @@ public final class SurveyManager {
 
     private static final SurveyManager INSTANCE = new SurveyManager();
     private static final String STORE_FILE = "discordpresence-surveys.json";
-    private static final int MAX_COMMENT = 300;
 
     public static SurveyManager get() {
         return INSTANCE;
@@ -107,6 +106,8 @@ public final class SurveyManager {
         // No "already answered" guard: the survey re-opens on every death and via /feedback, and
         // every submit posts.
         String cleaned = sanitizeComment(comment);
+        // A note too long for the embed field shows its start there and travels whole as note.txt.
+        String noteFile = SurveyLimits.needsAttachment(cleaned) ? SurveyLimits.fullNote(comment) : null;
         int timesAnswered = store.markAnswered(uuid, questionId); // including this one
 
         String name = player.getGameProfile().getName();
@@ -123,13 +124,13 @@ public final class SurveyManager {
             // extra detail; for a scale question it is the optional reason for the score. Label the
             // Discord field accordingly.
             String label = question.isChoice() ? "Details" : (question.hasScale() ? "Comment" : "Answer");
-            fields.add(new DeathField(label, cleaned));
+            fields.add(new DeathField(label, SurveyLimits.fieldExcerpt(cleaned)));
         }
         // The genuine survey-answer path: ping the seam's user ids AND post the survey-results copy.
         // Other reusers of the survey embed style (e.g. DT's Free Play / difficulty notices) call
         // postSurveyResponse instead — they never ping and never produce a results-channel copy.
         DiscordService.get().postSurveyAnswer(player, "📋 Feedback — " + name, question.prompt(), fields,
-                DiscordCredentials.providerSurveyPingUserIds(), timesAnswered);
+                DiscordCredentials.providerSurveyPingUserIds(), timesAnswered, noteFile);
 
         // If the player has now answered every question, the survey is complete — notify the
         // bundling mod so it can react (e.g. award an advancement). Fires on each completion;
@@ -181,12 +182,12 @@ public final class SurveyManager {
         return server != null && (server.isDedicatedServer() || DiscordPresenceClientConfig.isGranted());
     }
 
-    /** Single-line, length-capped comment safe for a Discord embed field. */
+    /** Single-line comment capped at {@link SurveyLimits#MAX_COMMENT}; {@link SurveyLimits#fieldExcerpt} fits it to a field. */
     static String sanitizeComment(String comment) {
         if (comment == null) {
             return "";
         }
         String s = comment.replace('\n', ' ').replace('\r', ' ').trim();
-        return s.length() > MAX_COMMENT ? s.substring(0, MAX_COMMENT) + "…" : s;
+        return s.length() > SurveyLimits.MAX_COMMENT ? s.substring(0, SurveyLimits.MAX_COMMENT) + "…" : s;
     }
 }

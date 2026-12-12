@@ -38,7 +38,8 @@ final class MultipartBody {
     }
 
     /**
-     * Build a body with a {@code payload_json} part and a single PNG file part.
+     * Build a body with a {@code payload_json} part and a single file part: a PNG, or another file
+     * whose type {@link #mimeFor} knows from its name.
      *
      * @param boundary    the multipart boundary (must not occur in the content)
      * @param payloadJson the {@code payload_json} value (the webhook message JSON)
@@ -48,7 +49,20 @@ final class MultipartBody {
      */
     static MultipartBody jsonWithPng(String boundary, String payloadJson,
                                      String fileField, String filename, byte[] png) {
-        return jsonWithFiles(boundary, payloadJson, List.of(new FilePart(fileField, filename, "image/png", png)));
+        // The type follows the filename, so a survey's note.txt (same path, live and resent) goes as text.
+        return jsonWithFiles(boundary, payloadJson,
+                List.of(new FilePart(fileField, filename, mimeFor(filename, "image/png"), png)));
+    }
+
+    /** A file's MIME type from its extension, or {@code fallback} for one this does not know. Pure. */
+    static String mimeFor(String filename, String fallback) {
+        String lower = filename == null ? "" : filename.toLowerCase(java.util.Locale.ROOT);
+        if (lower.endsWith(".gz")) return "application/gzip";
+        if (lower.endsWith(".zip")) return "application/zip";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".json")) return "application/json";
+        if (lower.endsWith(".txt") || lower.endsWith(".log")) return "text/plain; charset=utf-8";
+        return fallback;
     }
 
     /**

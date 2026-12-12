@@ -139,6 +139,20 @@ final class DiscordWebhookClient {
                                                            JsonObject embed, byte[] png, String filename,
                                                            String webhookOverride, String content,
                                                            List<String> allowedUserIds) {
+        return postReport(playerName, uuid, threadId, embed, png, filename, webhookOverride, content,
+                allowedUserIds, true);
+    }
+
+    /**
+     * As {@link #postReport(String, UUID, String, JsonObject, byte[], String, String, String, List)}, with
+     * {@code asEmbedImage} saying whether the attached file is the embed's picture. {@code false} attaches
+     * it as a plain file Discord lists under the message (a survey's {@code note.txt}); its type then
+     * follows its filename ({@link MultipartBody#mimeFor}).
+     */
+    static CompletableFuture<DiscordMessageRef> postReport(String playerName, UUID uuid, String threadId,
+                                                           JsonObject embed, byte[] png, String filename,
+                                                           String webhookOverride, String content,
+                                                           List<String> allowedUserIds, boolean asEmbedImage) {
         String webhookUrl = (webhookOverride != null && !webhookOverride.isBlank()
                 && !DiscordPresenceConfig.isDevWebhookOverrideActive())
                 ? webhookOverride
@@ -146,7 +160,7 @@ final class DiscordWebhookClient {
         if (webhookUrl.isBlank()) {
             return CompletableFuture.completedFuture(null);
         }
-        if (png != null && filename != null) {
+        if (asEmbedImage && png != null && filename != null) {
             JsonObject image = new JsonObject();
             image.addProperty("url", "attachment://" + filename);
             embed.add("image", image);

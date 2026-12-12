@@ -61,6 +61,24 @@ class DiscordDeathReportTest {
     }
 
     @Test
+    void multipartSingleFileTypeFollowsItsName() {
+        MultipartBody mb = MultipartBody.jsonWithPng(
+                "BOUND", "{}", "files[0]", "note.txt", "héllo".getBytes(StandardCharsets.UTF_8));
+        String body = new String(mb.body(), StandardCharsets.ISO_8859_1);
+        assertTrue(body.contains("filename=\"note.txt\""), "note file header");
+        assertTrue(body.contains("Content-Type: text/plain; charset=utf-8"), "text content-type");
+        assertFalse(body.contains("image/png"), "not sent as an image");
+        assertEquals("image/png", MultipartBody.mimeFor("photo", "image/png"), "unknown name keeps the fallback");
+    }
+
+    @Test
+    void surveyNoteBytesAreUtf8OrNothing() {
+        assertNull(DiscordService.noteBytes(null));
+        assertNull(DiscordService.noteBytes("  "));
+        assertEquals("ü", new String(DiscordService.noteBytes("ü"), StandardCharsets.UTF_8));
+    }
+
+    @Test
     void multipartBodyCarriesMultipleFilePartsInOrder() {
         MultipartBody mb = MultipartBody.jsonWithFiles("BOUND", "{\"content\":\"logs\"}", List.of(
                 new MultipartBody.FilePart("files[0]", "latest.log.gz", "application/gzip", new byte[]{1, 2, 3}),

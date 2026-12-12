@@ -10,6 +10,7 @@ import com.mojang.logging.LogUtils;
 import games.brennan.discordpresence.config.DiscordCredentials;
 import games.brennan.discordpresence.config.DiscordPresenceClientConfig;
 import games.brennan.discordpresence.config.DiscordPresenceConfig;
+import games.brennan.discordpresence.survey.SurveyLimits;
 import games.brennan.discordpresence.reincarnation.ReincarnationManager;
 import net.minecraft.ChatFormatting;
 import net.minecraft.advancements.AdvancementHolder;
@@ -30,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1117,7 +1119,7 @@ public final class DiscordService {
      * produces a copy in the survey-results channel.</p>
      */
     public void postSurveyResponse(ServerPlayer player, String title, String description, List<DeathField> fields) {
-        postSurveyResponse(player, title, description, fields, List.of(), false, 0);
+        postSurveyResponse(player, title, description, fields, List.of(), false, 0, null);
     }
 
     /**
@@ -1128,7 +1130,7 @@ public final class DiscordService {
      */
     public void postSurveyResponse(ServerPlayer player, String title, String description,
                                    List<DeathField> fields, List<String> pingUserIds) {
-        postSurveyResponse(player, title, description, fields, pingUserIds, false, 0);
+        postSurveyResponse(player, title, description, fields, pingUserIds, false, 0, null);
     }
 
     /**
@@ -1153,7 +1155,19 @@ public final class DiscordService {
      */
     public void postSurveyAnswer(ServerPlayer player, String title, String description,
                                  List<DeathField> fields, List<String> pingUserIds, int timesAnswered) {
-        postSurveyResponse(player, title, description, fields, pingUserIds, true, timesAnswered);
+        postSurveyAnswer(player, title, description, fields, pingUserIds, timesAnswered, null);
+    }
+
+    /**
+     * As {@link #postSurveyAnswer(ServerPlayer, String, String, List, List, int)}, also attaching
+     * {@code noteText} as {@link games.brennan.discordpresence.survey.SurveyLimits#NOTE_FILENAME} to both
+     * the threaded answer and its survey-results copy: the whole of a note too long for its embed field.
+     * {@code null} or blank attaches nothing.
+     */
+    public void postSurveyAnswer(ServerPlayer player, String title, String description,
+                                 List<DeathField> fields, List<String> pingUserIds, int timesAnswered,
+                                 String noteText) {
+        postSurveyResponse(player, title, description, fields, pingUserIds, true, timesAnswered, noteText);
     }
 
     /**
@@ -1163,7 +1177,7 @@ public final class DiscordService {
      */
     private void postSurveyResponse(ServerPlayer player, String title, String description,
                                     List<DeathField> fields, List<String> pingUserIds,
-                                    boolean copyToResultsChannel, int timesAnswered) {
+                                    boolean copyToResultsChannel, int timesAnswered, String noteText) {
         if (!enabled() || !networkAllowed(player.server)) {
             return;
         }
@@ -1181,14 +1195,17 @@ public final class DiscordService {
         }
         String threadId = threadStore.threadId(uuid); // into the player's thread when they have one (null → top-level)
         String pingContent = surveyPingContent(pingUserIds);
-        DiscordWebhookClient.postReport(name, uuid, threadId, embed, null, null, null, pingContent, pingUserIds)
+        byte[] note = noteBytes(noteText);
+        String noteName = note == null ? null : SurveyLimits.NOTE_FILENAME;
+        DiscordWebhookClient.postReport(name, uuid, threadId, embed, note, noteName, null, pingContent, pingUserIds,
+                        false)
                 .thenAccept(ref -> {
                     if (ref != null) {
                         reverse.put(ref.messageId(), uuid);
                         if (copyToResultsChannel) {
                             // Also drop a copy into the flat survey-results channel, linking back to this
                             // threaded original. Fires its own async post; its failure can't affect the above.
-                            postSurveyResultsCopy(name, uuid, title, description, fields, ref, tag);
+                            postSurveyResultsCopy(name, uuid, title, description, fields, ref, tag, note);
                         }
                     }
                 })
@@ -1196,6 +1213,11 @@ public final class DiscordService {
                     LOGGER.warn("Survey response post failed: {}", t.toString());
                     return null;
                 });
+    }
+
+    /** A note's UTF-8 bytes for its attached file, or {@code null} when there is nothing to attach. */
+    static byte[] noteBytes(String noteText) {
+        return noteText == null || noteText.isBlank() ? null : noteText.getBytes(StandardCharsets.UTF_8);
     }
 
     /** The player's client locale code (e.g. {@code en_us}), or {@code ""} when it can't be read. */
@@ -1220,7 +1242,8 @@ public final class DiscordService {
      * original carries, resolved by the caller while it was still on the server thread.
      */
     private void postSurveyResultsCopy(String name, UUID uuid, String title, String description,
-                                       List<DeathField> fields, DiscordMessageRef original, String tag) {
+                                       List<DeathField> fields, DiscordMessageRef original, String tag,
+                                       byte[] note) {
         if (!DiscordPresenceConfig.isSurveyResultsCopyEnabled()) {
             return;
         }
@@ -1230,7 +1253,8 @@ public final class DiscordService {
         // The footer text rides on the jump-link line here (small subtext) instead of the embed footer.
         String content = SurveyJumpLink.content(link, tag);
         String dest = DiscordPresenceConfig.getSurveyResultsWebhookUrl(); // blank → default webhook (postReport handles it)
-        DiscordWebhookClient.postReport(name, uuid, null, embed, null, null, dest, content, List.of())
+        DiscordWebhookClient.postReport(name, uuid, null, embed, note,
+                        note == null ? null : SurveyLimits.NOTE_FILENAME, dest, content, List.of(), false)
                 .thenAccept(ref -> {
                     if (ref != null) {
                         reverse.put(ref.messageId(), uuid);
@@ -1300,13 +1324,7 @@ public final class DiscordService {
 
     /** Best-effort MIME type from a filename extension; defaults to {@code application/octet-stream}. */
     private static String guessMime(String filename) {
-        String lower = filename.toLowerCase(Locale.ROOT);
-        if (lower.endsWith(".gz")) return "application/gzip";
-        if (lower.endsWith(".zip")) return "application/zip";
-        if (lower.endsWith(".png")) return "image/png";
-        if (lower.endsWith(".json")) return "application/json";
-        if (lower.endsWith(".txt") || lower.endsWith(".log")) return "text/plain";
-        return "application/octet-stream";
+        return MultipartBody.mimeFor(filename, "application/octet-stream");
     }
 
     /**
