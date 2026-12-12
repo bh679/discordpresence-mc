@@ -185,6 +185,22 @@ class DiscordResendQueueTest {
     }
 
     @Test
+    void aSurveyNoteFileSurvivesReloadAndKeepsItsName(@TempDir Path dir) throws IOException {
+        byte[] note = "a long note é".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String body = "{\"embeds\":[{\"title\":\"\uD83D\uDCCB Feedback\"}]}";
+        DiscordResendQueue q = new DiscordResendQueue();
+        q.load(queueFile(dir));
+        q.enqueue(URL, null, body, POST_ID, note, "note.txt");
+
+        DiscordResendQueue reloaded = new DiscordResendQueue();
+        reloaded.load(queueFile(dir));
+        QueuedPost post = drainCollecting(reloaded, false).get(0);
+        assertEquals("note.txt", post.filename(), "resent under its own name, so it goes as text");
+        assertEquals(body, post.rootJson(), "no image ref is added to the embed");
+        assertArrayEquals(note, reloaded.readPhoto(post));
+    }
+
+    @Test
     void postIdAndPhotoSurviveReload(@TempDir Path dir) throws IOException {
         DiscordResendQueue q = new DiscordResendQueue();
         q.load(queueFile(dir));
