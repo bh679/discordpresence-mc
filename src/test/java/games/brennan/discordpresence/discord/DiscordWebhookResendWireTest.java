@@ -100,6 +100,34 @@ class DiscordWebhookResendWireTest {
     }
 
     @Test
+    void aLongSurveyNoteGoesOutAsATextFileNotAnImage() throws Exception {
+        start(200, "{\"id\":\"1\",\"channel_id\":\"2\"}");
+        com.google.gson.JsonObject embed = new com.google.gson.JsonObject();
+        embed.addProperty("title", "Feedback");
+        byte[] note = "line one\nline two é".getBytes(StandardCharsets.UTF_8);
+        DiscordMessageRef ref = DiscordWebhookClient.postReport("Steve", java.util.UUID.randomUUID(), null, embed,
+                note, "note.txt", url(), null, List.of(), false).get(30, TimeUnit.SECONDS);
+        assertEquals("1", ref.messageId());
+        assertTrue(contentTypes.get(0).startsWith("multipart/form-data"));
+        String body = bodies.get(0);
+        assertTrue(body.contains("filename=\"note.txt\""));
+        assertTrue(body.contains("Content-Type: text/plain; charset=utf-8"));
+        assertFalse(body.contains("attachment://"), "the note is not the embed's picture");
+        assertTrue(new String(body.getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8)
+                .contains("line one\nline two é"), "the note goes whole, line breaks and all");
+    }
+
+    @Test
+    void aQueuedSurveyNoteResendsAsText() throws Exception {
+        start(200, "{\"id\":\"1\",\"channel_id\":\"2\"}");
+        assertTrue(resend(queued("{\"embeds\":[{\"title\":\"t\"}]}", POST_ID, POST_ID + ".png", "note.txt"),
+                "hi".getBytes(StandardCharsets.UTF_8)));
+        assertTrue(bodies.get(0).contains("filename=\"note.txt\""));
+        assertTrue(bodies.get(0).contains("Content-Type: text/plain; charset=utf-8"));
+        assertFalse(bodies.get(0).contains("image/png"));
+    }
+
+    @Test
     void aLostPhotoGoesOutTextOnlyNotBroken() throws Exception {
         start(200, "{\"id\":\"1\",\"channel_id\":\"2\"}");
         assertTrue(resend(queued(PHOTO_BODY, POST_ID, POST_ID + ".png", "photo.png"), null));
