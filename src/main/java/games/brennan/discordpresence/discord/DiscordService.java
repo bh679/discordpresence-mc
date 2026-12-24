@@ -10,6 +10,7 @@ import com.mojang.logging.LogUtils;
 import games.brennan.discordpresence.config.DiscordCredentials;
 import games.brennan.discordpresence.config.DiscordPresenceClientConfig;
 import games.brennan.discordpresence.config.DiscordPresenceConfig;
+import games.brennan.discordpresence.config.NetworkGate;
 import games.brennan.discordpresence.survey.SurveyLimits;
 import games.brennan.discordpresence.reincarnation.ReincarnationManager;
 import net.minecraft.ChatFormatting;
@@ -146,18 +147,21 @@ public final class DiscordService {
     }
 
     /**
-     * Whether the mod may use the network in the current context. Dedicated
-     * servers are always allowed (opt out via config); singleplayer / LAN waits
-     * on the one-time client consent.
+     * Whether the mod may use the network in the current context ({@link NetworkGate}): a dedicated
+     * server by its operator's setting (allowed unless the bundler registers one), singleplayer / LAN
+     * by the host's own stored answer to the one-time consent.
      */
     private boolean networkAllowed(MinecraftServer srv) {
+        return serverNetworkAllowed(srv);
+    }
+
+    /** {@link #networkAllowed} for callers outside this class. */
+    public static boolean serverNetworkAllowed(MinecraftServer srv) {
         if (srv == null) {
             return false;
         }
-        if (srv.isDedicatedServer()) {
-            return true;
-        }
-        return DiscordPresenceClientConfig.isGranted();
+        boolean dedicated = srv.isDedicatedServer();
+        return NetworkGate.serverAllowed(dedicated, !dedicated && DiscordPresenceClientConfig.isGrantedStored());
     }
 
     // --- server lifecycle ---

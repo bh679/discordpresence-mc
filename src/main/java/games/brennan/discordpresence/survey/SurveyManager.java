@@ -1,7 +1,6 @@
 package games.brennan.discordpresence.survey;
 
 import games.brennan.discordpresence.config.DiscordCredentials;
-import games.brennan.discordpresence.config.DiscordPresenceClientConfig;
 import games.brennan.discordpresence.config.DiscordPresenceConfig;
 import games.brennan.discordpresence.discord.DeathField;
 import games.brennan.discordpresence.discord.DiscordService;
@@ -179,7 +178,7 @@ public final class SurveyManager {
             return false;
         }
         MinecraftServer server = player.server;
-        return server != null && (server.isDedicatedServer() || DiscordPresenceClientConfig.isGranted());
+        return games.brennan.discordpresence.discord.DiscordService.serverNetworkAllowed(server);
     }
 
     /** Single-line comment capped at {@link SurveyLimits#MAX_COMMENT}; {@link SurveyLimits#fieldExcerpt} fits it to a field. */
