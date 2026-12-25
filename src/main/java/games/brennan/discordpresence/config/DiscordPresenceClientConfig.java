@@ -73,8 +73,16 @@ public final class DiscordPresenceClientConfig {
         return isLoaded() ? NETWORK_CONSENT.get() : Consent.UNSET;
     }
 
-    /** True only when the player explicitly granted network access on this client. */
+    /**
+     * True when this client may use the network right now: the player granted it on this client, or
+     * accepted it for the server they are connected to ({@link NetworkGate#setSessionGrant}).
+     */
     public static boolean isGranted() {
+        return isGrantedStored() || NetworkGate.sessionGrant();
+    }
+
+    /** True only when the player's own stored answer is a grant, whatever server they are on. */
+    public static boolean isGrantedStored() {
         return getConsent() == Consent.GRANTED;
     }
 
