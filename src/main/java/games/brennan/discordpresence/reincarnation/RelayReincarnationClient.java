@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.mojang.logging.LogUtils;
+import games.brennan.discordpresence.compat.EchoUploadHooks;
 import games.brennan.discordpresence.discord.DiscordHttp;
 import org.slf4j.Logger;
 
@@ -15,7 +16,9 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 
 /**
  * Talks to the relay's cross-world reincarnation pool — {@code POST}/{@code GET <base>/reincarnations}.
@@ -41,12 +44,24 @@ final class RelayReincarnationClient {
      * bands); {@code difficulty} blank ⇒ omitted, and the relay files the record in its legacy partition.
      */
     record PostPayload(String snapshot, String name, String playerId, Integer carriage,
-                       String skinUrl, List<String> friends, String difficulty) {
+                       String skinUrl, List<String> friends, String difficulty, Long runSec) {
+
+        /** A record with no life length known ({@code runSec} is then left out of the body). */
+        PostPayload(String snapshot, String name, String playerId, Integer carriage,
+                    String skinUrl, List<String> friends, String difficulty) {
+            this(snapshot, name, playerId, carriage, skinUrl, friends, difficulty, null);
+        }
 
         /** A record with no difficulty captured — the shape before the pool was partitioned. */
         PostPayload(String snapshot, String name, String playerId, Integer carriage,
                     String skinUrl, List<String> friends) {
             this(snapshot, name, playerId, carriage, skinUrl, friends, "");
+        }
+
+        /** This record with the life's active seconds; null or negative leaves it without one. */
+        PostPayload withRunSec(Long seconds) {
+            return new PostPayload(snapshot, name, playerId, carriage, skinUrl, friends, difficulty,
+                    seconds != null && seconds >= 0L ? seconds : null);
         }
     }
 
@@ -83,6 +98,9 @@ final class RelayReincarnationClient {
         if (p.difficulty() != null && !p.difficulty().isBlank()) {
             o.addProperty("difficulty", p.difficulty());
         }
+        if (p.runSec() != null && p.runSec() >= 0L) {
+            o.addProperty("runSec", p.runSec());
+        }
         if (p.friends() != null && !p.friends().isEmpty()) {
             JsonArray arr = new JsonArray();
             for (String f : p.friends()) {
@@ -95,6 +113,52 @@ final class RelayReincarnationClient {
             }
         }
         return o.toString();
+    }
+
+    /**
+     * A copy of the JSON object {@code body} with {@code proof: {name, serverId}}; {@code body} itself
+     * when there is no usable proof. The proof is only ever put on the copy that is sent.
+     */
+    static String withProof(String body, EchoUploadHooks.Proof proof) {
+        if (proof == null || proof.name() == null || proof.serverId() == null) {
+            return body;
+        }
+        try {
+            JsonElement root = JsonParser.parseString(body);
+            if (!root.isJsonObject() || root.getAsJsonObject().has("proof")) {
+                return body;
+            }
+            JsonObject p = new JsonObject();
+            p.addProperty("name", proof.name());
+            p.addProperty("serverId", proof.serverId());
+            root.getAsJsonObject().add("proof", p);
+            return root.toString();
+        } catch (RuntimeException e) {
+            return body;
+        }
+    }
+
+    /** The player a record is about, or null when its {@code playerId} is absent or not a uuid. */
+    static UUID playerOf(PostPayload p) {
+        if (p == null || p.playerId() == null || p.playerId().isBlank()) {
+            return null;
+        }
+        try {
+            return UUID.fromString(p.playerId());
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /**
+     * The body to send for {@code payload} right now: its own fields plus, when the host mod can give
+     * one ({@link EchoUploadHooks}), a proof for the player it is about. Asked on every call, so a
+     * record sent late never carries an old proof. Never completes exceptionally.
+     */
+    static CompletableFuture<String> bodyToSend(PostPayload payload) {
+        String body = buildPostBody(payload);
+        return EchoUploadHooks.proofFor(playerOf(payload))
+                .handle((proof, t) -> t == null ? withProof(body, proof) : body);
     }
 
     /** Back-compat overload with no conditional-GET tag (always a full band). */
@@ -259,16 +323,34 @@ final class RelayReincarnationClient {
      * cadence, so this no longer fires-and-forgets.
      */
     static CompletableFuture<Integer> post(String base, PostPayload payload) {
+        return post(payload, body -> send(base, body));
+    }
+
+    /** As {@link #post(String, PostPayload)} over {@code transport} (body in, status out). Test seam. */
+    static CompletableFuture<Integer> post(PostPayload payload,
+                                           Function<String, CompletableFuture<Integer>> transport) {
+        return bodyToSend(payload).thenCompose(body -> {
+            try {
+                CompletableFuture<Integer> sent = transport.apply(body);
+                return sent != null ? sent : CompletableFuture.<Integer>completedFuture(null);
+            } catch (RuntimeException e) {
+                return CompletableFuture.<Integer>completedFuture(null);
+            }
+        }).exceptionally(e -> null);
+    }
+
+    private static CompletableFuture<Integer> send(String base, String body) {
         HttpRequest req;
         try {
             req = HttpRequest.newBuilder(URI.create(base + PATH))
                     .timeout(DiscordHttp.TIMEOUT)
                     .header("User-Agent", "DiscordPresence")
                     .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(buildPostBody(payload), StandardCharsets.UTF_8))
+                    .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
                     .build();
         } catch (Exception e) {
-            LOGGER.debug("Discord Presence: bad reincarnation POST URL ({}): {}", base, e.toString());
+            // Neither the address (it holds the relay capability) nor the exception text (it quotes it).
+            LOGGER.debug("Discord Presence: bad reincarnation POST URL ({})", e.getClass().getSimpleName());
             return CompletableFuture.completedFuture(null);
         }
         return DiscordHttp.CLIENT.sendAsync(req, HttpResponse.BodyHandlers.ofString())
@@ -323,7 +405,7 @@ final class RelayReincarnationClient {
                     .GET()
                     .build();
         } catch (Exception e) {
-            LOGGER.debug("Discord Presence: bad reincarnation GET URL ({}): {}", base, e.toString());
+            LOGGER.debug("Discord Presence: bad reincarnation GET URL ({})", e.getClass().getSimpleName());
             return CompletableFuture.completedFuture(new FetchResult(false, null, List.of()));
         }
         return DiscordHttp.CLIENT.sendAsync(req, HttpResponse.BodyHandlers.ofString())

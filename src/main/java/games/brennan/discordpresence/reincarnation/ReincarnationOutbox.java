@@ -42,7 +42,9 @@ import java.util.Map;
  *
  * <p>Backed by a small JSON file ({@code discordpresence-reincarnation.json}):
  * {@code {"posted":[...keys...], "queue":[{key,snapshot,...}, ...]}}. Older files with only
- * {@code "posted"} load fine (empty queue) — an upgrade never re-posts an already-delivered death.
+ * {@code "posted"} load fine (empty queue); so do files without {@code "lengths"}, the active seconds
+ * of lives whose death is not queued yet. A proof is never part of the file: the sender adds one to the
+ * copy it sends. Files with only {@code "posted"} load fine (empty queue) — an upgrade never re-posts an already-delivered death.
  * Mirrors the {@code OnlinePresenceStore} write-through idiom (tmp file + atomic move). Best-effort: a
  * missing/corrupt file yields empty state and never throws into game logic.</p>
  */
@@ -65,6 +67,15 @@ final class ReincarnationOutbox {
     /** Death keys with a POST in flight, so a retry never races itself across ticks. Guarded by {@code this}. */
     private final LinkedHashSet<String> inFlight = new LinkedHashSet<>();
 
+    /** Max life lengths kept for deaths not queued yet (each waits at most one tick while a world runs). */
+    static final int MAX_LENGTHS = 200;
+
+    /** A life's active seconds, told to us at death, waiting for that death to be queued. */
+    private record NotedLength(String playerId, long runSec) {}
+
+    /** Noted life lengths by death key. Insertion-ordered, oldest evicted. Guarded by {@code this}. */
+    private final LinkedHashMap<String, NotedLength> lengths = new LinkedHashMap<>();
+
     private volatile Path file;
 
     /** Replace the in-memory state from {@code file} (best-effort). */
@@ -73,6 +84,7 @@ final class ReincarnationOutbox {
         delivered.clear();
         queue.clear();
         inFlight.clear();
+        lengths.clear();
         if (file == null || !Files.exists(file)) {
             return;
         }
@@ -97,15 +109,72 @@ final class ReincarnationOutbox {
                     }
                 }
             }
+            JsonElement len = obj.get("lengths");
+            if (len != null && len.isJsonArray()) {
+                for (JsonElement el : len.getAsJsonArray()) {
+                    if (el == null || !el.isJsonObject()) {
+                        continue;
+                    }
+                    JsonObject o = el.getAsJsonObject();
+                    String key = optString(o, "key");
+                    String playerId = optString(o, "playerId");
+                    Long runSec = optLong(o, "runSec");
+                    if (key != null && !key.isBlank() && playerId != null && runSec != null && runSec >= 0L
+                            && !delivered.contains(key)) {
+                        lengths.put(key, new NotedLength(playerId, runSec));
+                    }
+                }
+            }
             trimOldest(delivered, MAX_KEYS);
             trimOldestQueue();
+            trimOldestLengths();
             LOGGER.info("Discord Presence: loaded reincarnation outbox ({} delivered, {} queued).",
                     delivered.size(), queue.size());
         } catch (Exception e) {
             LOGGER.warn("Discord Presence: failed to read reincarnation outbox {}; starting fresh.", file, e);
             delivered.clear();
             queue.clear();
+            lengths.clear();
         }
+    }
+
+    /**
+     * Keep the active seconds of the life behind death {@code key} (write-through). A death that is
+     * already queued without a length takes it at once; one already delivered ignores it.
+     */
+    synchronized void noteLength(String key, String playerId, long runSec) {
+        if (key == null || key.isBlank() || playerId == null || playerId.isBlank() || runSec < 0L
+                || delivered.contains(key)) {
+            return;
+        }
+        PostPayload queued = queue.get(key);
+        if (queued != null) {
+            if (queued.runSec() == null && playerId.equalsIgnoreCase(queued.playerId()) && !inFlight.contains(key)) {
+                queue.put(key, queued.withRunSec(runSec));
+                save();
+            }
+            return;
+        }
+        lengths.put(key, new NotedLength(playerId, runSec));
+        trimOldestLengths();
+        save();
+    }
+
+    /**
+     * Take the length noted for death {@code key}, or null. It is given only to the player it was noted
+     * for; either way the note is used up. The caller's {@link #enqueue} persists the removal.
+     */
+    synchronized Long takeLength(String key, String playerId) {
+        NotedLength noted = key == null ? null : lengths.remove(key);
+        if (noted == null || playerId == null || !noted.playerId().equalsIgnoreCase(playerId)) {
+            return null;
+        }
+        return noted.runSec();
+    }
+
+    /** Test/diagnostic seam: life lengths waiting for their death to be queued. */
+    synchronized int notedLengthCount() {
+        return lengths.size();
     }
 
     /** Whether {@code key} is new work: a non-blank key that is neither delivered nor already queued. */
@@ -185,6 +254,14 @@ final class ReincarnationOutbox {
         }
     }
 
+    private void trimOldestLengths() {
+        Iterator<Map.Entry<String, NotedLength>> it = lengths.entrySet().iterator();
+        while (lengths.size() > MAX_LENGTHS && it.hasNext()) {
+            it.next();
+            it.remove();
+        }
+    }
+
     private void save() {
         Path target = this.file;
         if (target == null) {
@@ -202,6 +279,17 @@ final class ReincarnationOutbox {
             JsonObject obj = new JsonObject();
             obj.add("posted", postedArr);
             obj.add("queue", queueArr);
+            if (!lengths.isEmpty()) {
+                JsonArray lengthArr = new JsonArray();
+                for (Map.Entry<String, NotedLength> e : lengths.entrySet()) {
+                    JsonObject o = new JsonObject();
+                    o.addProperty("key", e.getKey());
+                    o.addProperty("playerId", e.getValue().playerId());
+                    o.addProperty("runSec", e.getValue().runSec());
+                    lengthArr.add(o);
+                }
+                obj.add("lengths", lengthArr);
+            }
             if (target.getParent() != null) {
                 Files.createDirectories(target.getParent());
             }
@@ -236,6 +324,9 @@ final class ReincarnationOutbox {
         }
         if (p.difficulty() != null && !p.difficulty().isBlank()) {
             o.addProperty("difficulty", p.difficulty());
+        }
+        if (p.runSec() != null) {
+            o.addProperty("runSec", p.runSec());
         }
         if (p.friends() != null && !p.friends().isEmpty()) {
             JsonArray arr = new JsonArray();
@@ -275,7 +366,19 @@ final class ReincarnationOutbox {
         return new QueueEntry(key, new PostPayload(
                 snapshot, optString(o, "name"), optString(o, "playerId"),
                 optInt(o, "carriage"), optString(o, "skinUrl"), friends,
-                difficulty == null ? "" : difficulty));
+                difficulty == null ? "" : difficulty).withRunSec(optLong(o, "runSec")));
+    }
+
+    private static Long optLong(JsonObject o, String key) {
+        JsonElement e = o.get(key);
+        if (e == null || e.isJsonNull() || !e.isJsonPrimitive()) {
+            return null;
+        }
+        try {
+            return e.getAsLong();
+        } catch (NumberFormatException ex) {
+            return null;
+        }
     }
 
     private static String optString(JsonObject o, String key) {
