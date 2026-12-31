@@ -1,6 +1,7 @@
 package games.brennan.discordpresence.reincarnation;
 
 import com.mojang.logging.LogUtils;
+import games.brennan.discordpresence.compat.EchoUploadHooks;
 import games.brennan.discordpresence.config.DiscordPresenceConfig;
 import games.brennan.discordpresence.discord.DiscordHttp;
 import games.brennan.discordpresence.reincarnation.RelayReincarnationClient.PostPayload;
@@ -15,9 +16,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * Coordinates the cross-world reincarnation bridge between PlayerMob's {@code ReincarnationSource}
@@ -99,6 +102,8 @@ public final class ReincarnationManager {
             registered = true;
         }
         outbox.load(FMLPaths.CONFIGDIR.get().resolve(OUTBOX_FILE));
+        EchoUploadHooks.installLifeLengthSink(
+                (key, player, runSec) -> outbox.noteLength(key, player.toString(), runSec));
         task = DiscordHttp.SCHEDULER.scheduleAtFixedRate(
                 this::tick, INTERVAL_SECONDS, INTERVAL_SECONDS, TimeUnit.SECONDS);
         LOGGER.info("Discord Presence: cross-world reincarnation active (relay pool, polling every {}s).",
@@ -283,7 +288,9 @@ public final class ReincarnationManager {
                     // may have been logged on another difficulty (or long ago, in which case it is blank and
                     // the relay files it in its legacy partition).
                     new PostPayload(snapshot, d.name(), playerId, carriage, d.skinUrl(), friends,
-                            d.difficulty()));
+                            d.difficulty())
+                            // The life's active seconds, when the host mod told us at death.
+                            .withRunSec(outbox.takeLength(d.key(), playerId)));
         }
         drainOutbox(base);
     }
@@ -294,12 +301,27 @@ public final class ReincarnationManager {
      * slow POST from being re-sent by the following tick. Best-effort; never throws.
      */
     private void drainOutbox(String base) {
+        drain(outbox, payload -> RelayReincarnationClient.post(base, payload));
+    }
+
+    /** As {@link #drainOutbox} over {@code poster} (payload in, HTTP status or null out). Test seam. */
+    static void drain(ReincarnationOutbox outbox, Function<PostPayload, CompletableFuture<Integer>> poster) {
         for (Map.Entry<String, PostPayload> e : outbox.queued().entrySet()) {
             String key = e.getKey();
             if (!outbox.tryBeginSend(key)) {
                 continue; // a POST for this death is already in flight from a prior tick
             }
-            RelayReincarnationClient.post(base, e.getValue()).whenComplete((status, err) -> {
+            CompletableFuture<Integer> sent;
+            try {
+                sent = poster.apply(e.getValue());
+            } catch (RuntimeException ex) {
+                sent = null;
+            }
+            if (sent == null) {
+                outbox.endSend(key);
+                continue;
+            }
+            sent.whenComplete((status, err) -> {
                 try {
                     if (err == null && status != null && status / 100 == 2) {
                         outbox.markDelivered(key); // record the dedup key + remove the queued payload
