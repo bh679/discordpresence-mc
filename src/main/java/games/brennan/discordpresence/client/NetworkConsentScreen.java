@@ -121,6 +121,8 @@ public final class NetworkConsentScreen extends Screen {
     private static final int COLOR_TOGGLE_OFF_TEXT = 0xFFA0A0A0;
 
     private final Screen previousScreen;
+    /** Set when the card may be backed out of without an answer; see the two-argument constructor. */
+    private final Runnable onCancel;
 
     // Layout, computed in init() and consumed by render().
     private int panelX;
@@ -179,8 +181,20 @@ public final class NetworkConsentScreen extends Screen {
     private int toggleStatesFor = -1;
 
     public NetworkConsentScreen(Screen previousScreen) {
+        this(previousScreen, null);
+    }
+
+    /**
+     * The card for a player who opened it themselves, so they can back out: "Not now" always stands beside
+     * the confirming button, and it and Esc close the card with nothing saved.
+     *
+     * @param onCancel told when the player backs out, before the previous screen returns; {@code null} gives
+     *                 the card that must be answered
+     */
+    public NetworkConsentScreen(Screen previousScreen, Runnable onCancel) {
         super(Component.translatable(KEY_TITLE)); // narration title
         this.previousScreen = previousScreen;
+        this.onCancel = onCancel;
     }
 
     @Override
@@ -375,22 +389,7 @@ public final class NetworkConsentScreen extends Screen {
         footnoteY = cursor;
         cursor += footnoteLines.size() * LINE_STEP + footnoteBelow;
 
-        int buttonY = cursor;
-        if (choice != null && choice.hasConfirmLabel()) {
-            // Single confirming button. Esc stays the only decline — see the class note.
-            addRenderableWidget(Button.builder(Component.literal(choice.confirmLabel()), b -> answer(Consent.GRANTED))
-                    .bounds(innerLeft, buttonY, innerWidth, BUTTON_H)
-                    .build());
-        } else {
-            // Two buttons in a row at the card bottom.
-            int buttonW = (innerWidth - BUTTON_GAP) / 2;
-            addRenderableWidget(Button.builder(Component.translatable(KEY_ENABLE), b -> answer(Consent.GRANTED))
-                    .bounds(innerLeft, buttonY, buttonW, BUTTON_H)
-                    .build());
-            addRenderableWidget(Button.builder(Component.translatable(KEY_NOT_NOW), b -> answer(Consent.DENIED))
-                    .bounds(innerLeft + buttonW + BUTTON_GAP, buttonY, innerWidth - buttonW - BUTTON_GAP, BUTTON_H)
-                    .build());
-        }
+        addAnswerButtons(innerLeft, cursor, innerWidth);
     }
 
     /**
@@ -470,19 +469,25 @@ public final class NetworkConsentScreen extends Screen {
         tipW = innerWidth;
         cursor += tipH + GAP_BULLETS;
 
-        if (choice.hasConfirmLabel()) {
-            addRenderableWidget(Button.builder(Component.literal(choice.confirmLabel()), b -> answer(Consent.GRANTED))
-                    .bounds(innerLeft, cursor, innerWidth, BUTTON_H)
-                    .build());
-        } else {
-            int buttonW = (innerWidth - BUTTON_GAP) / 2;
-            addRenderableWidget(Button.builder(Component.translatable(KEY_ENABLE), b -> answer(Consent.GRANTED))
-                    .bounds(innerLeft, cursor, buttonW, BUTTON_H)
-                    .build());
-            addRenderableWidget(Button.builder(Component.translatable(KEY_NOT_NOW), b -> answer(Consent.DENIED))
-                    .bounds(innerLeft + buttonW + BUTTON_GAP, cursor, innerWidth - buttonW - BUTTON_GAP, BUTTON_H)
-                    .build());
-        }
+        addAnswerButtons(innerLeft, cursor, innerWidth);
+    }
+
+    /**
+     * The card's bottom row: one confirming button when the bundler named one and the card must be answered,
+     * otherwise a confirming button with "Not now" beside it.
+     */
+    private void addAnswerButtons(int x, int y, int rowW) {
+        boolean named = choice != null && choice.hasConfirmLabel();
+        Component confirm = named ? Component.literal(choice.confirmLabel()) : Component.translatable(KEY_ENABLE);
+        boolean single = named && onCancel == null;
+        int confirmW = single ? rowW : (rowW - BUTTON_GAP) / 2;
+        addRenderableWidget(Button.builder(confirm, b -> answer(Consent.GRANTED))
+                .bounds(x, y, confirmW, BUTTON_H)
+                .build());
+        if (single) return;
+        addRenderableWidget(Button.builder(Component.translatable(KEY_NOT_NOW), b -> onClose())
+                .bounds(x + confirmW + BUTTON_GAP, y, rowW - confirmW - BUTTON_GAP, BUTTON_H)
+                .build());
     }
 
     /**
@@ -701,19 +706,29 @@ public final class NetworkConsentScreen extends Screen {
         return false;
     }
 
-    /** Esc does nothing: only the card's buttons answer it (see the class javadoc). */
+    /** Esc does nothing on a card that must be answered (see the class javadoc); otherwise it backs out. */
     @Override
     public boolean shouldCloseOnEsc() {
-        return false;
+        return onCancel != null;
     }
 
     /**
-     * Any other close (not Esc, which {@link #shouldCloseOnEsc()} blocks) behaves like "Not now":
-     * record DENIED so the prompt is answered, not re-shown.
+     * "Not now" and any other close. Backs out with nothing saved where the card allows it; otherwise
+     * records DENIED so the prompt is answered, not re-shown.
      */
     @Override
     public void onClose() {
-        answer(Consent.DENIED);
+        if (onCancel == null) {
+            answer(Consent.DENIED);
+            return;
+        }
+        try {
+            onCancel.run();
+        } catch (Throwable t) {
+            // A misbehaving bundler must not trap the player on the consent card.
+            LOGGER.warn("Consent cancel listener threw; the card still closed.", t);
+        }
+        this.minecraft.setScreen(previousScreen);
     }
 
     /**
